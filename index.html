@@ -1094,6 +1094,7 @@
                                                 <i class="fa-solid fa-paste"></i> لصق
                                             </button>
                                             <button type="button" @click="saveGasSettings()" class="bg-blue-900 hover:bg-blue-800 text-white px-3 py-1.5 rounded font-bold text-xs shrink-0">حفظ الرابط</button>
+                                            <button type="button" @click="testGasConnection()" class="bg-slate-700 hover:bg-slate-800 text-white px-3 py-1.5 rounded font-bold text-xs shrink-0">فحص الاتصال</button>
                                         </div>
                                         <div class="flex flex-wrap items-center gap-2 pt-1">
                                             <button type="button" @click="syncToGoogleDrive(false)" :disabled="driveSyncBusy"
@@ -4492,6 +4493,38 @@
                     return true;
                 },
 
+                async testGasConnection() {
+                    const url = (this.gasUrl || '').trim();
+                    if (!url) {
+                        this.notify('يرجى إدخال رابط Google Apps Script أولاً.', 'error');
+                        return;
+                    }
+                    if (!url.includes('/exec')) {
+                        this.notify('تنبيه: الرابط يجب أن ينتهي بـ /exec وليس /dev أو /1.', 'error');
+                        return;
+                    }
+                    this.driveSyncBusy = true;
+                    try {
+                        const fetchUrl = `${url}${url.includes('?') ? '&' : '?'}email=${encodeURIComponent(this.currentUser)}`;
+                        const res = await fetch(fetchUrl, { redirect: 'follow' });
+                        const text = await res.text();
+                        try {
+                            const data = JSON.parse(text);
+                            if (data && (data.ok || data.notFound)) {
+                                this.notify('الاتصال بالرابط ناجح ويعمل بشكل سليم ✓');
+                            } else {
+                                this.notify('رد السكربت بخطأ: ' + ((data && data.error) || 'غير معروف'), 'error');
+                            }
+                        } catch (_) {
+                            this.notify('السكربت أعاد صفحة HTML بدل JSON — تأكد من تفويض صلاحيات DriveApp ونشر التطبيق كـ "أي شخص".', 'error');
+                        }
+                    } catch (err) {
+                        this.notify('فشل الاتصال: ' + (err && err.message ? err.message : 'تحقق من الرابط أو الشبكة'), 'error');
+                    } finally {
+                        this.driveSyncBusy = false;
+                    }
+                },
+
                 async syncToGoogleDrive(silent = false) {
                     const url = (this.gasUrl || '').trim();
                     if (!url) {
@@ -4503,12 +4536,14 @@
                         return;
                     }
                     this.driveSyncBusy = true;
+                    const payload = this.buildFullBackupPayload();
+                    const bodyStr = JSON.stringify({ email: this.currentUser, payload });
                     try {
-                        const payload = this.buildFullBackupPayload();
                         const res = await fetch(url, {
                             method: 'POST',
+                            redirect: 'follow',
                             headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-                            body: JSON.stringify({ email: this.currentUser, payload })
+                            body: bodyStr
                         });
                         const data = await res.json();
                         if (data && data.ok) {
@@ -4519,7 +4554,20 @@
                             if (!silent) this.notify('تعذر الرفع إلى Google Drive: ' + ((data && data.error) || 'خطأ غير معروف'), 'error');
                         }
                     } catch (err) {
-                        if (!silent) this.notify('تعذر الاتصال برابط Google Apps Script.', 'error');
+                        // محاولة بديلة عبر no-cors لإرسال البيانات حتى لو حجب المتصفح قراءة الرد بعد إعادة التوجيه
+                        try {
+                            await fetch(url, {
+                                method: 'POST',
+                                mode: 'no-cors',
+                                headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                                body: bodyStr
+                            });
+                            this.lastCloudSync = new Date().toLocaleString('ar-SY');
+                            localStorage.setItem('mahasen_last_cloud_sync', this.lastCloudSync);
+                            if (!silent) this.notify('تم إرسال البيانات إلى Google Drive (تحقق عبر زر الجلب أو فحص الاتصال).');
+                        } catch (err2) {
+                            if (!silent) this.notify('تعذر الاتصال بالرابط: ' + (err && err.message ? err.message : ''), 'error');
+                        }
                     } finally {
                         this.driveSyncBusy = false;
                     }
@@ -4538,8 +4586,15 @@
                     this.driveSyncBusy = true;
                     try {
                         const fetchUrl = `${url}${url.includes('?') ? '&' : '?'}email=${encodeURIComponent(this.currentUser)}`;
-                        const res = await fetch(fetchUrl);
-                        const data = await res.json();
+                        const res = await fetch(fetchUrl, { redirect: 'follow' });
+                        const text = await res.text();
+                        let data = null;
+                        try {
+                            data = JSON.parse(text);
+                        } catch (_) {
+                            if (!silent) this.notify('الرابط أعاد صفحة HTML بدل بيانات JSON — تأكد من تفويض DriveApp في Google Apps Script.', 'error');
+                            return;
+                        }
                         if (data && data.ok && data.payload) {
                             if (this.applyFullBackupPayload(data.payload)) {
                                 this.lastCloudSync = new Date().toLocaleString('ar-SY');
@@ -4547,10 +4602,10 @@
                                 if (!silent) this.notify('تم جلب واستعادة كافة البيانات من Google Drive بنجاح.');
                             }
                         } else {
-                            if (!silent) this.notify(data && data.notFound ? 'لا توجد نسخة محفوظة لهذا الإيميل على Google Drive بعد.' : 'تعذر الجلب من Google Drive.', 'error');
+                            if (!silent) this.notify(data && data.notFound ? 'لا توجد نسخة محفوظة لهذا الإيميل على Google Drive بعد.' : ('تعذر الجلب: ' + ((data && data.error) || '')), 'error');
                         }
                     } catch (err) {
-                        if (!silent) this.notify('تعذر الاتصال برابط Google Apps Script.', 'error');
+                        if (!silent) this.notify('تعذر الاتصال بالرابط: ' + (err && err.message ? err.message : ''), 'error');
                     } finally {
                         this.driveSyncBusy = false;
                     }
